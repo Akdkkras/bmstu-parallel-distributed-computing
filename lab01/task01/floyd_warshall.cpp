@@ -4,6 +4,7 @@
 #include <climits>
 #include <algorithm>
 #include <barrier>
+#include <exception>
 #include <thread>
 
 using namespace std;
@@ -25,37 +26,111 @@ FloydWarshall::FloydWarshall(const vector<vector<int>>& graph) {
 }
 
 void FloydWarshall::run() {
+    if (n == 0) {
+        return;
+    }
+
+    // Не менее 64 строк на поток; для малых графов работает только главный поток.
+    constexpr unsigned int minRowsPerThread = 64;
     const unsigned int threadCount = min(
-        static_cast<unsigned int>(n),
-        max(1u, thread::hardware_concurrency())
+        max(1u, thread::hardware_concurrency()),
+        max(1u, static_cast<unsigned int>(n) / minRowsPerThread)
     );
 
     barrier syncPoint(threadCount);
+    vector<int> rowK(n), columnK(n), nextToK(n);
+    vector<exception_ptr> errors(threadCount);
     vector<thread> threads;
+    threads.reserve(threadCount - 1);
+    bool stop = false;
 
-    for (unsigned int threadId = 0; threadId < threadCount; threadId++) {
-        threads.emplace_back([&, threadId]() {
-            for (int k = 0; k < n; k++) {
-                // Каждый поток обрабатывает свою часть строк матрицы.
-                for (int i = threadId; i < n; i += threadCount) {
-                    for (int j = 0; j < n; j++) {
-                        if (dist[i][k] != INT_MAX && dist[k][j] != INT_MAX) {
-                            if (dist[i][j] > dist[i][k] + dist[k][j]) {
-                                dist[i][j] = dist[i][k] + dist[k][j];
-                                next[i][j] = next[i][k];
-                            }
-                        }
+    auto updateRows = [&](unsigned int threadId) {
+        // Непрерывный блок строк вместо чередования строк разных потоков.
+        const int begin = static_cast<size_t>(n) * threadId / threadCount;
+        const int end = static_cast<size_t>(n) * (threadId + 1) / threadCount;
+        for (int i = begin; i < end; i++) {
+            if (columnK[i] == INT_MAX) {
+                continue;
+            }
+            for (int j = 0; j < n; j++) {
+                if (rowK[j] != INT_MAX) {
+                    const int candidate = columnK[i] + rowK[j];
+                    if (dist[i][j] > candidate) {
+                        dist[i][j] = candidate;
+                        next[i][j] = nextToK[i];
                     }
                 }
-
-                // К следующему k можно перейти только после завершения всех потоков.
-                syncPoint.arrive_and_wait();
             }
-        });
+        }
+    };
+
+    try {
+        // Блок с номером 0 обрабатывает главный поток.
+        for (unsigned int threadId = 1; threadId < threadCount; threadId++) {
+            threads.emplace_back([&, threadId]() {
+                while (true) {
+                    // Ожидаем готовые снимки либо команду завершения.
+                    syncPoint.arrive_and_wait();
+                    if (stop) {
+                        return;
+                    }
+                    try {
+                        updateRows(threadId);
+                    } catch (...) {
+                        errors[threadId] = current_exception();
+                    }
+                    // Даже при исключении участвуем в завершении текущего шага.
+                    syncPoint.arrive_and_wait();
+                }
+            });
+        }
+    } catch (...) {
+        // Если создание потока не удалось, исключаем незапущенных участников.
+        stop = true;
+        for (size_t missing = threads.size() + 1; missing < threadCount; missing++) {
+            syncPoint.arrive_and_drop();
+        }
+        syncPoint.arrive_and_wait();
+        for (thread& worker : threads) {
+            worker.join();
+        }
+        throw;
     }
+
+    for (int k = 0; k < n; k++) {
+        // После предыдущего барьера матрицы не изменяются рабочими потоками.
+        copy(dist[k].begin(), dist[k].end(), rowK.begin());
+        for (int i = 0; i < n; i++) {
+            columnK[i] = dist[i][k];
+            nextToK[i] = next[i][k];
+        }
+
+        syncPoint.arrive_and_wait();
+        try {
+            updateRows(0);
+        } catch (...) {
+            errors[0] = current_exception();
+        }
+        syncPoint.arrive_and_wait();
+
+        if (any_of(errors.begin(), errors.end(), [](const exception_ptr& error) {
+                return error != nullptr;
+            })) {
+            break;
+        }
+    }
+
+    // Освобождаем потоки, ожидающие начала следующего шага.
+    stop = true;
+    syncPoint.arrive_and_wait();
 
     for (thread& worker : threads) {
         worker.join();
+    }
+    for (const exception_ptr& error : errors) {
+        if (error) {
+            rethrow_exception(error);
+        }
     }
 
     // Проверка на отрицательные циклы
