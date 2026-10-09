@@ -731,9 +731,9 @@ void HttpClient::crawlWebsite(
                 }
 
                 pendingTasks--;
+                // Изменение условия ожидания и уведомление выполняются под одним mutex.
+                condition.notify_all();
             }
-
-            condition.notify_all();
         }
     };
 
