@@ -8,3 +8,5 @@ build/
 *.out
 
 parallel_cpp/
+rk1/
+parallel_openmp/
