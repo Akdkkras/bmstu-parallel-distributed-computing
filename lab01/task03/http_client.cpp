@@ -710,8 +710,10 @@ void HttpClient::crawlWebsite(
                 );
             }
 
+            bool shouldNotify = false;
             {
                 std::lock_guard<std::mutex> lock(dataMutex);
+                const bool queueWasEmpty = toVisit.empty();
 
                 for (const std::string& error : errors) {
                     std::cerr << error << std::endl;
@@ -731,7 +733,12 @@ void HttpClient::crawlWebsite(
                 }
 
                 pendingTasks--;
-                // Изменение условия ожидания и уведомление выполняются под одним mutex.
+                // Уведомляем при появлении работы в пустой очереди или завершении обхода.
+                shouldNotify =
+                    (queueWasEmpty && !toVisit.empty()) || pendingTasks == 0;
+            }
+
+            if (shouldNotify) {
                 condition.notify_all();
             }
         }
