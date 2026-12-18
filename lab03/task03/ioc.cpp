@@ -1,15 +1,14 @@
-#include <iostream>
-#include <vector>
-#include <string>
-#include <map>
-#include <algorithm>
+#include <mpi.h>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <map>
 #include <sstream>
-#include <iomanip>
-#include <chrono>
+#include <string>
+#include <vector>
 
-const std::string IOC_FEED_PATH = "ioc/dataset/iocs.txt";
-const std::string DATA_SOURCES_PATH = "ioc/dataset/sources.txt";
+namespace fs = std::filesystem;
 
 struct IOCPattern {
     std::string type;
@@ -18,11 +17,10 @@ struct IOCPattern {
     std::string severity;
 };
 
-struct ScanResult {
-    std::string data_source;
-    IOCPattern matched_ioc;
-    std::string context;
-    long timestamp;
+// Два целых числа можно передать одним элементом MPI_2INT.
+struct Match {
+    int line;
+    int ioc;
 };
 
 std::string trim(const std::string& text) {
@@ -34,184 +32,163 @@ std::string trim(const std::string& text) {
     return text.substr(start, end - start + 1);
 }
 
-std::vector<std::string> split_line(const std::string& line, char delimiter) {
-    std::vector<std::string> parts;
-    std::stringstream stream(line);
-    std::string part;
-
-    while (std::getline(stream, part, delimiter)) {
-        parts.push_back(part);
-    }
-
-    return parts;
-}
-
-class IOCScanner {
-private:
-    std::vector<IOCPattern> known_iocs;
-    
-public:
-    bool load_iocs(const std::string& feed_path) {
-        std::ifstream feed(feed_path);
-        if (!feed.is_open()) {
-            return false;
-        }
-        
-        known_iocs.clear();
-        std::string line;
-        
-        while (std::getline(feed, line)) {
-            std::string trimmed = trim(line);
-            if (trimmed.empty() || trimmed[0] == '#') {
-                continue;
-            }
-            
-            std::vector<std::string> parts = split_line(trimmed, ';');
-            if (parts.size() != 4) {
-                continue;
-            }
-            
-            IOCPattern ioc;
-            ioc.type = trim(parts[0]);
-            ioc.value = trim(parts[1]);
-            ioc.description = trim(parts[2]);
-            ioc.severity = trim(parts[3]);
-            known_iocs.push_back(ioc);
-        }
-        
-        return true;
-    }
-    
-    std::vector<ScanResult> scan_data_chunk(const std::string& data_source, const std::string& data_chunk) {
-        std::vector<ScanResult> findings;
-        
-        for (const auto& ioc : known_iocs) {
-            if (ioc.type == "string" || ioc.type == "domain") {
-                if (data_chunk.find(ioc.value) != std::string::npos) {
-                    ScanResult result;
-                    result.data_source = data_source;
-                    result.matched_ioc = ioc;
-                    result.context = "Found in data chunk";
-                    result.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::system_clock::now().time_since_epoch()).count();
-                    findings.push_back(result);
-                }
-            }
-        }
-        
-        return findings;
-    }
-    
-    std::vector<ScanResult> scan_file(const std::string& file_path) {
-        std::vector<ScanResult> findings;
-        std::ifstream file(file_path);
-        
-        if (!file.is_open()) {
-            ScanResult error_result;
-            error_result.data_source = file_path;
-            error_result.matched_ioc = {"error", "", "Cannot open file", "LOW"};
-            error_result.context = "File access error";
-            findings.push_back(error_result);
-            return findings;
-        }
-        
-        std::string line;
-        int line_number = 0;
-        
-        while (std::getline(file, line)) {
-            line_number++;
-            auto line_findings = scan_data_chunk(file_path + ":" + std::to_string(line_number), line);
-            findings.insert(findings.end(), line_findings.begin(), line_findings.end());
-        }
-        
-        file.close();
-        return findings;
-    }
-};
-
-bool load_data_sources(const std::string& sources_path, std::vector<std::string>& sources) {
-    std::ifstream file(sources_path);
-    if (!file.is_open()) {
-        return false;
-    }
-    
+std::vector<IOCPattern> load_iocs(std::istream& feed, int rank) {
+    std::vector<IOCPattern> iocs;
     std::string line;
-    
-    while (std::getline(file, line)) {
-        std::string trimmed = trim(line);
-        if (!trimmed.empty() && trimmed[0] != '#') {
-            sources.push_back(trimmed);
+    while (std::getline(feed, line)) {
+        line = trim(line);
+        if (line.empty() || line[0] == '#') {
+            continue;
         }
+        if (line.find(';') == std::string::npos) {
+            iocs.push_back({"string", line, "Текстовый индикатор", "UNKNOWN"});
+            continue;
+        }
+
+        std::stringstream stream(line);
+        std::vector<std::string> parts;
+        std::string part;
+        while (std::getline(stream, part, ';')) {
+            parts.push_back(trim(part));
+        }
+        if (line.back() == ';' || parts.size() != 4 || parts[0].empty() ||
+            parts[1].empty() || parts[2].empty() || parts[3].empty()) {
+            if (rank == 0) {
+                std::cerr << "[WARN] Пропущена некорректная запись: " << line << '\n';
+            }
+            continue;
+        }
+        iocs.push_back({parts[0], parts[1], parts[2], parts[3]});
     }
-    
-    return true;
+    return iocs;
 }
 
-void generate_ioc_report(const std::vector<ScanResult>& results) {
-    std::map<std::string, int> severity_stats;
-    std::map<std::string, std::vector<ScanResult>> findings_by_source;
-    
-    for (const auto& result : results) {
-        severity_stats[result.matched_ioc.severity]++;
-        findings_by_source[result.data_source].push_back(result);
+std::vector<Match> scan_file(const fs::path& path, const std::vector<IOCPattern>& iocs) {
+    std::error_code error;
+    if (!fs::is_regular_file(fs::symlink_status(path, error))) {
+        std::cerr << "[WARN] Пропуск файла: " + path.string() + '\n';
+        return {};
     }
-    
-    std::cout << "\n ОТЧЕТ ПО ПОИСКУ IoC" << std::endl;
-    std::cout << "==========================================" << std::endl;
-    std::cout << "Всего найдено совпадений: " << results.size() << std::endl;
-    
-    std::cout << "\n СТАТИСТИКА ПО УРОВНЮ:" << std::endl;
-    for (const auto& stat : severity_stats) {
-        std::cout << "  " << stat.first << ": " << stat.second << std::endl;
+    std::ifstream file(path);
+    if (!file) {
+        std::cerr << "[ERROR] Не удалось открыть " + path.string() + '\n';
+        return {};
     }
-    
-    std::cout << "\n ОБНАРУЖЕННЫЕ УГРОЗЫ:" << std::endl;
-    for (const auto& source : findings_by_source) {
-        if (!source.second.empty()) {
-            std::cout << "\nИсточник: " << source.first << std::endl;
-            for (const auto& finding : source.second) {
-                std::cout << "  [" << finding.matched_ioc.severity << "] " 
-                          << finding.matched_ioc.description << std::endl;
-                std::cout << "     Тип: " << finding.matched_ioc.type 
-                          << ", Значение: " << finding.matched_ioc.value << std::endl;
-                std::cout << "     Контекст: " << finding.context << std::endl;
+
+    std::vector<Match> matches;
+    std::string line;
+    int line_number = 0;
+    while (std::getline(file, line)) {
+        ++line_number;
+        for (int i = 0; i < static_cast<int>(iocs.size()); ++i) {
+            if (line.find(iocs[i].value) != std::string::npos) {
+                matches.push_back({line_number, i});
             }
         }
     }
+    return matches;
 }
 
-int main() {
-    std::cout << "🔍 Запуск поиска индикаторов компрометации..." << std::endl;
-    
-    IOCScanner scanner;
-    if (!scanner.load_iocs(IOC_FEED_PATH)) {
-        std::cerr << "Не удалось открыть базу IoC: " << IOC_FEED_PATH << std::endl;
-        return 1;
+void distribute_files(int size, std::vector<std::vector<Match>>& results) {
+    int next = 0;
+    int file_count = static_cast<int>(results.size());
+    auto send_job = [&](int worker) {
+        int job = next < file_count ? next++ : -1;
+        MPI_Send(&job, 1, MPI_INT, worker, 0, MPI_COMM_WORLD);
+    };
+
+    for (int worker = 1; worker < size; ++worker) {
+        send_job(worker);
     }
-    
-    std::vector<std::string> data_sources;
-    if (!load_data_sources(DATA_SOURCES_PATH, data_sources)) {
-        std::cerr << "Не удалось открыть список источников: " << DATA_SOURCES_PATH << std::endl;
-        return 1;
+    for (int done = 0; done < file_count; ++done) {
+        int header[2];
+        MPI_Status status;
+        MPI_Recv(header, 2, MPI_INT, MPI_ANY_SOURCE, 1, MPI_COMM_WORLD, &status);
+        int worker = status.MPI_SOURCE;
+        auto& matches = results[header[0]];
+        matches.resize(header[1]);
+        MPI_Recv(matches.data(), header[1], MPI_2INT, worker, 2, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        send_job(worker);
     }
-    
-    std::vector<ScanResult> all_findings;
-    
-    auto start_time = std::chrono::high_resolution_clock::now();
-    
-    std::cout << "Источников данных для сканирования: " << data_sources.size() << std::endl;
-    
-    for (const auto& source : data_sources) {
-        auto findings = scanner.scan_file(source);
-        all_findings.insert(all_findings.end(), findings.begin(), findings.end());
+}
+
+void generate_ioc_report(const std::vector<std::string>& sources,
+                         const std::vector<IOCPattern>& iocs,
+                         const std::vector<std::vector<Match>>& results) {
+    std::map<std::string, int> severity_stats;
+    int total = 0;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        for (const Match& match : results[i]) {
+            const auto& ioc = iocs[match.ioc];
+            std::cout << sources[i] << ':' << match.line << " [" << ioc.severity << "] "
+                      << ioc.type << " " << ioc.value << " — " << ioc.description << '\n';
+            ++severity_stats[ioc.severity];
+            ++total;
+        }
     }
-    
-    auto end_time = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
-    
-    std::cout << "Время выполнения: " << duration.count() << " мс" << std::endl;
-    
-    generate_ioc_report(all_findings);
-    
+    std::cout << "Всего найдено совпадений: " << total << '\n';
+    for (const auto& [severity, count] : severity_stats) {
+        std::cout << severity << ": " << count << '\n';
+    }
+}
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    // У всех процессов одинаковые списки, поэтому достаточно передавать номера.
+    fs::path dir = argc > 1 ? argv[1] : "";
+    std::ifstream feed(dir / "ioc/dataset/iocs.txt");
+    std::ifstream list(dir / "ioc/dataset/sources.txt");
+    if (!feed || !list) {
+        std::cerr << "[ERROR] Не удалось открыть базу IoC или список файлов\n";
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    auto iocs = load_iocs(feed, rank);
+    std::vector<std::string> sources;
+    std::string line;
+    while (std::getline(list, line)) {
+        line = trim(line);
+        if (!line.empty() && line[0] != '#') {
+            sources.push_back(line);
+        }
+    }
+
+    MPI_Barrier(MPI_COMM_WORLD);
+    double start = MPI_Wtime();
+    if (rank == 0) {
+        std::vector<std::vector<Match>> results(sources.size());
+        if (size == 1) {
+            for (size_t i = 0; i < sources.size(); ++i) {
+                results[i] = scan_file(dir / sources[i], iocs);
+            }
+        } else {
+            distribute_files(size, results);
+        }
+        double elapsed = (MPI_Wtime() - start) * 1000;
+        std::cout << "[INFO] Файлов в списке: " << sources.size() << ", процессов: " << size << '\n';
+        std::cout << "[INFO] Время сканирования: " << elapsed << " мс\n";
+        generate_ioc_report(sources, iocs, results);
+    } else {
+        while (true) {
+            int job;
+            MPI_Recv(&job, 1, MPI_INT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            if (job == -1) {
+                break;
+            }
+            if (std::getenv("IOC_DEBUG")) {
+                std::cerr << "[DEBUG] Процесс " + std::to_string(rank) +
+                             " проверяет " + sources[job] + '\n';
+            }
+            auto matches = scan_file(dir / sources[job], iocs);
+            int header[2] = {job, static_cast<int>(matches.size())};
+            MPI_Send(header, 2, MPI_INT, 0, 1, MPI_COMM_WORLD);
+            MPI_Send(matches.data(), header[1], MPI_2INT, 0, 2, MPI_COMM_WORLD);
+        }
+    }
+
+    MPI_Finalize();
     return 0;
 }
